@@ -5,13 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>STK Push Bot</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
     label { display: block; font-size: 0.9rem; margin-bottom: 0.35rem; color: #94a3b8; }
     textarea, input { width: 100%; box-sizing: border-box; background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 0.65rem; font-family: ui-monospace, monospace; }
-    textarea { min-height: 130px; }
+    textarea { min-height: 140px; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-top: 0.75rem; }
-    button { margin-top: 0.9rem; background: #16a34a; color: white; border: 0; border-radius: 6px; padding: 0.7rem 1.2rem; font-weight: 600; cursor: pointer; }
+    .pager { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; flex-wrap: wrap; }
+    button { background: #16a34a; color: white; border: 0; border-radius: 6px; padding: 0.65rem 1.15rem; font-weight: 600; cursor: pointer; }
+    .pager button { background: #334155; padding: 0.45rem 0.8rem; font-size: 0.85rem; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #334155; }
@@ -21,10 +23,10 @@
 </head>
 <body>
   <h1>M-Pesa STK Push Bot</h1>
-  <p class="meta">1 request / 3s queue with numbered env-var rotation. Watch live progress here and full JSON logs in Render.</p>
+  <p class="meta">Up to 10,000 numbers/batch · 1 request / 3s · Numbered slot rotation · Full logs in Render.</p>
 
   <form class="card" id="botForm">
-    <label for="phones">Phone numbers (one per line, or comma-separated: 07..., 01..., 254...)</label>
+    <label for="phones">Phone numbers (up to 10,000; one per line or comma-separated: 07..., 01..., 254...)</label>
     <textarea id="phones" placeholder="0712345678&#10;254700000002&#10;0110000000" required></textarea>
 
     <div class="row">
@@ -38,11 +40,16 @@
       </div>
     </div>
 
-    <button id="submitBtn" type="submit">Start STK Queue</button>
+    <button id="submitBtn" type="submit" style="margin-top: 0.9rem;">Start STK Queue</button>
   </form>
 
   <div class="card" id="statusCard" style="display:none;">
     <div class="meta" id="summary"></div>
+    <div class="pager">
+      <button type="button" id="prevPage">Prev 200</button>
+      <button type="button" id="nextPage">Next 200</button>
+      <span class="meta" id="pageInfo" style="margin:0;"></span>
+    </div>
     <table>
       <thead>
         <tr><th>#</th><th>Input</th><th>Normalized</th><th>Slot</th><th>Status</th><th>Detail</th></tr>
@@ -52,12 +59,20 @@
   </div>
 
   <script>
+    const PAGE_SIZE = 200;
     const form = document.getElementById("botForm");
     const submitBtn = document.getElementById("submitBtn");
     const statusCard = document.getElementById("statusCard");
     const summaryEl = document.getElementById("summary");
+    const pageInfoEl = document.getElementById("pageInfo");
     const rowsEl = document.getElementById("rows");
+    const prevBtn = document.getElementById("prevPage");
+    const nextBtn = document.getElementById("nextPage");
+
     let pollTimer = null;
+    let activeJobId = null;
+    let offset = 0;
+    let totalItems = 0;
 
     function statusClass(s) {
       if (s === "sent") return "ok";
@@ -66,9 +81,16 @@
     }
 
     function renderJob(job) {
+      totalItems = job.totalItems ?? job.total;
       statusCard.style.display = "block";
       summaryEl.textContent =
         `Job ${job.id} — ${job.status.toUpperCase()} | Completed: ${job.completed}/${job.total} | Sent: ${job.sent} | Failed/Invalid: ${job.failed}`;
+
+      const start = Math.min(offset + 1, totalItems);
+      const end = Math.min(offset + job.items.length, totalItems);
+      pageInfoEl.textContent = totalItems ? `Showing ${start}-${end} of ${totalItems}` : "No items";
+      prevBtn.disabled = offset <= 0;
+      nextBtn.disabled = offset + PAGE_SIZE >= totalItems;
 
       rowsEl.innerHTML = job.items.map((it) => `
         <tr>
@@ -82,14 +104,22 @@
       `).join("");
     }
 
+    async function fetchPage() {
+      if (!activeJobId) return null;
+      const res = await fetch(`/api/jobs/${activeJobId}?offset=${offset}&limit=${PAGE_SIZE}`);
+      if (!res.ok) return null;
+      const { job } = await res.json();
+      renderJob(job);
+      return job;
+    }
+
     async function poll(jobId) {
+      activeJobId = jobId;
+      offset = 0;
       clearInterval(pollTimer);
       const tick = async () => {
-        const res = await fetch(`/api/jobs/${jobId}`);
-        if (!res.ok) return;
-        const { job } = await res.json();
-        renderJob(job);
-        if (job.status === "completed") {
+        const job = await fetchPage();
+        if (job && job.status === "completed") {
           clearInterval(pollTimer);
           submitBtn.disabled = false;
         }
@@ -97,6 +127,18 @@
       await tick();
       pollTimer = setInterval(tick, 1500);
     }
+
+    prevBtn.addEventListener("click", () => {
+      offset = Math.max(0, offset - PAGE_SIZE);
+      fetchPage();
+    });
+
+    nextBtn.addEventListener("click", () => {
+      if (offset + PAGE_SIZE < totalItems) {
+        offset += PAGE_SIZE;
+        fetchPage();
+      }
+    });
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
