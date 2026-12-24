@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STK Push Bot</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
+    label { display: block; font-size: 0.9rem; margin-bottom: 0.35rem; color: #94a3b8; }
+    textarea, input { width: 100%; box-sizing: border-box; background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 0.65rem; font-family: ui-monospace, monospace; }
+    textarea { min-height: 130px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-top: 0.75rem; }
+    button { margin-top: 0.9rem; background: #16a34a; color: white; border: 0; border-radius: 6px; padding: 0.7rem 1.2rem; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #334155; }
+    .ok { color: #4ade80; } .err { color: #f87171; } .wait { color: #facc15; }
+    .meta { font-size: 0.9rem; color: #cbd5e1; margin-bottom: 0.75rem; }
+  </style>
+</head>
+<body>
+  <h1>M-Pesa STK Push Bot</h1>
+  <p class="meta">1 request / 3s queue with numbered env-var rotation. Watch live progress here and full JSON logs in Render.</p>
+
+  <form class="card" id="botForm">
+    <label for="phones">Phone numbers (one per line, or comma-separated: 07..., 01..., 254...)</label>
+    <textarea id="phones" placeholder="0712345678&#10;254700000002&#10;0110000000" required></textarea>
+
+    <div class="row">
+      <div>
+        <label for="amount">Amount (KES)</label>
+        <input id="amount" type="number" min="1" step="1" value="10" required />
+      </div>
+      <div>
+        <label for="prefix">Reference Prefix</label>
+        <input id="prefix" type="text" value="BOT" />
+      </div>
+    </div>
+
+    <button id="submitBtn" type="submit">Start STK Queue</button>
+  </form>
+
+  <div class="card" id="statusCard" style="display:none;">
+    <div class="meta" id="summary"></div>
+    <table>
+      <thead>
+        <tr><th>#</th><th>Input</th><th>Normalized</th><th>Slot</th><th>Status</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const form = document.getElementById("botForm");
+    const submitBtn = document.getElementById("submitBtn");
+    const statusCard = document.getElementById("statusCard");
+    const summaryEl = document.getElementById("summary");
+    const rowsEl = document.getElementById("rows");
+    let pollTimer = null;
+
+    function statusClass(s) {
+      if (s === "sent") return "ok";
+      if (s === "failed" || s === "invalid") return "err";
+      return "wait";
+    }
+
+    function renderJob(job) {
+      statusCard.style.display = "block";
+      summaryEl.textContent =
+        `Job ${job.id} — ${job.status.toUpperCase()} | Completed: ${job.completed}/${job.total} | Sent: ${job.sent} | Failed/Invalid: ${job.failed}`;
+
+      rowsEl.innerHTML = job.items.map((it) => `
+        <tr>
+          <td>${it.index}</td>
+          <td>${it.rawPhone}</td>
+          <td>${it.phone || "-"}</td>
+          <td>${it.slot ? `slot-${it.slot}` : "-"}</td>
+          <td class="${statusClass(it.status)}">${it.status}</td>
+          <td>${it.error || it.requestId || it.message || ""}</td>
+        </tr>
+      `).join("");
+    }
+
+    async function poll(jobId) {
+      clearInterval(pollTimer);
+      const tick = async () => {
+        const res = await fetch(`/api/jobs/${jobId}`);
+        if (!res.ok) return;
+        const { job } = await res.json();
+        renderJob(job);
+        if (job.status === "completed") {
+          clearInterval(pollTimer);
+          submitBtn.disabled = false;
+        }
+      };
+      await tick();
+      pollTimer = setInterval(tick, 1500);
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      submitBtn.disabled = true;
+      const phones = document.getElementById("phones").value;
+      const amount = Number(document.getElementById("amount").value);
+      const referencePrefix = document.getElementById("prefix").value;
+
+      const res = await fetch("/api/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phones, amount, referencePrefix }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "Failed to start job");
+        submitBtn.disabled = false;
+        return;
+      }
+      renderJob(data.job);
+      poll(data.jobId);
+    });
+  </script>
+</body>
+</html>
