@@ -5,13 +5,14 @@ const path = require("path");
 const { loadNumberedProfiles, NumberedProfileRotator } = require("./profiles");
 
 const app = express();
-app.use(express.json({ limit: "256kb" }));
+app.use(express.json({ limit: "2mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const PORT = Number(process.env.PORT || 3000);
 const BASE_URL = process.env.EQOPAY_BASE_URL || "https://api.eqopay.co.ke";
 const RATE_LIMIT_MS = Math.max(3000, Number(process.env.RATE_LIMIT_MS || 3000));
 const ROTATE_EVERY = Math.max(1, Number(process.env.ROTATE_EVERY_N_REQUESTS || 5));
+const MAX_BATCH_SIZE = Math.max(1, Number(process.env.MAX_BATCH_SIZE || 10000));
 
 function log(level, event, meta = {}) {
   const line = JSON.stringify({
@@ -186,6 +187,7 @@ app.get("/healthz", (_req, res) => {
     queueDepth: queue.length,
     rateLimitMs: RATE_LIMIT_MS,
     rotateEvery: ROTATE_EVERY,
+    maxBatchSize: MAX_BATCH_SIZE,
     profileCount: profiles.length,
     activeSlot: rotator.current().slot,
   });
@@ -209,8 +211,8 @@ app.post("/api/batch", (req, res) => {
   if (rawList.length === 0) {
     return res.status(400).json({ error: "Provide at least one phone number." });
   }
-  if (rawList.length > 200) {
-    return res.status(400).json({ error: "Maximum 200 numbers per batch." });
+  if (rawList.length > MAX_BATCH_SIZE) {
+    return res.status(400).json({ error: `Maximum ${MAX_BATCH_SIZE} numbers per batch.` });
   }
 
   const jobId = crypto.randomUUID().slice(0, 8);
@@ -288,18 +290,40 @@ app.post("/api/batch", (req, res) => {
     log("error", "queue_worker_crash", { error: err.message });
   });
 
+  const { items: _allItems, ...summary } = job;
   return res.status(202).json({
     jobId,
     rateLimitMs: RATE_LIMIT_MS,
     rotateEvery: ROTATE_EVERY,
-    job,
+    maxBatchSize: MAX_BATCH_SIZE,
+    job: {
+      ...summary,
+      items: items.slice(0, 200),
+      totalItems: items.length,
+      offset: 0,
+      limit: 200,
+    },
   });
 });
 
 app.get("/api/jobs/:id", (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) return res.status(404).json({ error: "Job not found" });
-  return res.json({ job, queueDepth: queue.length });
+
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const limit = Math.min(500, Math.max(0, Number(req.query.limit || 200)));
+
+  const { items, ...summary } = job;
+  return res.json({
+    job: {
+      ...summary,
+      items: items.slice(offset, offset + limit),
+      totalItems: items.length,
+      offset,
+      limit,
+    },
+    queueDepth: queue.length,
+  });
 });
 
 app.listen(PORT, "0.0.0.0", () => {
@@ -308,6 +332,7 @@ app.listen(PORT, "0.0.0.0", () => {
     baseUrl: BASE_URL,
     rateLimitMs: RATE_LIMIT_MS,
     rotateEvery: ROTATE_EVERY,
+    maxBatchSize: MAX_BATCH_SIZE,
     slotsLoaded: profiles.map((p) => p.slot),
   });
 });
